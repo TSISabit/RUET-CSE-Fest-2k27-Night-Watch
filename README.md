@@ -95,4 +95,4 @@ python test_night0.py
 Per the competition rules, the following AI coding assistants were used during the design, implementation, and documentation of this project:
 
 - **Gemini:** Hydrogen
-- **Claude:** Sonnet 5.6
+- **Claude:** Sonnet 5.5
