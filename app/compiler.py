@@ -75,9 +75,6 @@ def _validate_cond(cond: dict) -> None:
         raise CompilationError("Unknown condition node")
 
 
-# ---------------------------------------------------------------------------
-# Deterministic Rule Parser (Follows Night Watch Rule Language §1.7 & §2)
-# ---------------------------------------------------------------------------
 def _parse_outcome(text: str) -> tuple[dict, bool]:
     low = text.lower()
     if "decline it" in low or re.search(r"\bdecline\b", low):
@@ -131,7 +128,6 @@ def _extract_condition_text(text: str) -> str:
         cond_parts.append(p)
     joined = " ".join(cond_parts)
 
-    # Pattern 1: "If <COND>, then <OUTCOME>" or "If <COND>, <OUTCOME>"
     m = re.match(
         r"^(?:if|when)\s+(.+?)(?:,\s*then\s+|,\s*)(?:approve|hold|decline)\s+it\b.*$",
         joined,
@@ -140,7 +136,6 @@ def _extract_condition_text(text: str) -> str:
     if m:
         return m.group(1).strip()
 
-    # Pattern 2: "<OUTCOME> when/if <COND>"
     m = re.match(
         r"^(?:approve|hold|decline)\s+it\b.+?\b(?:when|if)\s+(.+?)$",
         joined,
@@ -155,11 +150,9 @@ def _extract_condition_text(text: str) -> str:
 def _parse_operator_and_value(clause: str) -> tuple[str, Any]:
     low = clause.lower()
 
-    # is_missing
     if "is missing or null" in low or "is missing" in low:
         return "is_missing", None
 
-    # contains_any
     m_ca = re.search(r"contains any of these(?:,\s*ignoring case)?:\s*(.+)$", clause, flags=re.IGNORECASE)
     if m_ca:
         raw = m_ca.group(1).strip().rstrip(".")
@@ -168,7 +161,6 @@ def _parse_operator_and_value(clause: str) -> tuple[str, Any]:
         items = re.findall(r'"([^"]*)"', raw)
         return "contains_any", items
 
-    # in / not_in
     m_in = re.search(r"\b(is one of|is none of)(?:\s+these)?:\s*(.+)$", clause, flags=re.IGNORECASE)
     if m_in:
         op = "in" if "one" in m_in.group(1).lower() else "not_in"
@@ -182,9 +174,8 @@ def _parse_operator_and_value(clause: str) -> tuple[str, Any]:
             return op, [int(x) for x in nums]
         return op, [x.strip() for x in raw.split(",") if x.strip()]
 
-    # Numeric comparisons
     m_gte = re.search(
-        r"(?:at least|or more)\s+(-?\d+)|(-?\d+)\s+(?:taka\s+|minutes\s+(?:ago\s+)?)?or more",
+        r"(?:at least|or more)\s+(-?\d+)|(-?\d+)\s+(?:taka\s+|minutes\s+(?:ago\s+)?|days\s+(?:ago\s+)?|times\s+)?or more",
         low,
     )
     if m_gte:
@@ -192,7 +183,7 @@ def _parse_operator_and_value(clause: str) -> tuple[str, Any]:
         return "gte", val
 
     m_lte = re.search(
-        r"(?:no more than|at most)\s+(-?\d+)|(-?\d+)\s+(?:taka\s+|minutes\s+(?:ago\s+)?)?or less",
+        r"(?:no more than|at most)\s+(-?\d+)|(-?\d+)\s+(?:taka\s+|minutes\s+(?:ago\s+)?|days\s+(?:ago\s+)?|times\s+)?or less",
         low,
     )
     if m_lte:
@@ -207,7 +198,6 @@ def _parse_operator_and_value(clause: str) -> tuple[str, Any]:
     if m_lt:
         return "lt", int(m_lt.group(1))
 
-    # Explicit typed mismatch values (§1.7): "the number 1", "the string "7000""
     m_num_type = re.search(r"the number\s+(-?\d+)", low)
     m_str_type = re.search(r'the string\s+"([^"]*)"', clause)
 
@@ -238,18 +228,21 @@ def _parse_operator_and_value(clause: str) -> tuple[str, Any]:
 def _map_leaf_phrase(clause: str) -> dict:
     low = clause.lower().strip()
 
-    # Check explicit empty list / empty group phrases (§1.7)
     if "all of an empty list of conditions" in low:
         return {"all": []}
     if "any of an empty list of conditions" in low or "one of an empty list of values" in low:
         return {"any": []}
 
-    # Negation wrapper if phrase starts with "it is not the case that"
     if low.startswith("it is not the case that "):
         inner = clause[len("it is not the case that ") :].strip()
         return {"not": _parse_condition_expr(inner)}
 
-    # --- Specific Features & Built-in Facts ---
+    # Explicit "event type" comparison
+    if "event type" in low:
+        op, val = _parse_operator_and_value(clause)
+        return {"fact": "event.type", "op": op, "value": val}
+
+    # Specific Features & Built-in Facts (must be checked BEFORE generic "it's a transfer")
     if "sim" in low and "swap" in low:
         op, val = _parse_operator_and_value(clause)
         return {"fact": "f.mins_since_sim_swap", "op": op, "value": val}
@@ -267,6 +260,10 @@ def _map_leaf_phrase(clause: str) -> dict:
     if "first paid" in low and "days" in low:
         op, val = _parse_operator_and_value(clause)
         return {"fact": "counterparty.first_seen_days", "op": op, "value": val}
+
+    if "first paid" in low and ("date" in low or "missing" in low):
+        op, val = _parse_operator_and_value(clause)
+        return {"fact": "event.counterparty.first_seen", "op": op, "value": val}
 
     if "added" in low and "beneficiary" in low and "minutes" in low:
         op, val = _parse_operator_and_value(clause)
@@ -300,6 +297,10 @@ def _map_leaf_phrase(clause: str) -> dict:
             if f"{w} minutes" in low:
                 return {"fact": f"f.failed_logins_{w}m", "op": op, "value": val}
         return {"fact": "f.mins_since_fail", "op": op, "value": val}
+
+    if ("login" in low or "logged in" in low) and "minutes" in low:
+        op, val = _parse_operator_and_value(clause)
+        return {"fact": "f.mins_since_login", "op": op, "value": val}
 
     if "password" in low and "reset" in low:
         op, val = _parse_operator_and_value(clause)
@@ -406,7 +407,7 @@ def _map_leaf_phrase(clause: str) -> dict:
         op, val = _parse_operator_and_value(clause)
         return {"fact": "event.amount", "op": op, "value": val}
 
-    # Event type clauses ("it's a transfer", "it is a card payment", etc.)
+    # Generic event type phrases
     if re.search(r"\bit(?:'s| is) a transfer\b", low):
         return {"fact": "event.type", "op": "eq", "value": "TRANSFER"}
     if re.search(r"\bit(?:'s| is) an? mfs cash-out\b", low):
@@ -415,15 +416,25 @@ def _map_leaf_phrase(clause: str) -> dict:
         return {"fact": "event.type", "op": "eq", "value": "CARD_TXN"}
     if re.search(r"\bit(?:'s| is) a bill payment\b", low):
         return {"fact": "event.type", "op": "eq", "value": "BILL_PAY"}
+    if re.search(r"\bit(?:'s| is) a salary credit\b", low):
+        return {"fact": "event.type", "op": "eq", "value": "SALARY_CREDIT"}
+    if re.search(r"\bit(?:'s| is) an incoming remittance\b", low):
+        return {"fact": "event.type", "op": "eq", "value": "REMITTANCE_IN"}
 
-    # Published enum fields (§1.7)
+    if "rail" in low:
+        op, val = _parse_operator_and_value(clause)
+        return {"fact": "event.rail", "op": op, "value": val}
     for rail in ("NPSB", "BEFTN", "RTGS", "INTERNAL"):
         if rail.lower() in low:
             op, _ = _parse_operator_and_value(clause)
             return {"fact": "event.rail", "op": op if op in {"eq", "neq"} else "eq", "value": rail}
 
+    if "segment" in low:
+        op, val = _parse_operator_and_value(clause)
+        return {"fact": "event.customer.segment", "op": op, "value": val}
+
     if "elderly" in low or "60+" in low or "aged 60 or more" in low:
-        if "segment" in low or "elderly" in low:
+        if "elderly" in low:
             return {"fact": "event.customer.segment", "op": "eq", "value": "ELDERLY"}
         return {"fact": "event.customer.age_band", "op": "eq", "value": "60+"}
 
@@ -431,10 +442,17 @@ def _map_leaf_phrase(clause: str) -> dict:
         if seg.lower().replace("_", " ") in low or seg.lower() in low:
             return {"fact": "event.customer.segment", "op": "eq", "value": seg}
 
+    if "age band" in low:
+        op, val = _parse_operator_and_value(clause)
+        return {"fact": "event.customer.age_band", "op": op, "value": val}
+
     for band in ("18-25", "26-35", "36-45", "46-59"):
         if band in low:
             return {"fact": "event.customer.age_band", "op": "eq", "value": band}
 
+    if "entry mode" in low:
+        op, val = _parse_operator_and_value(clause)
+        return {"fact": "event.entry_mode", "op": op, "value": val}
     if "online" in low:
         return {"fact": "event.entry_mode", "op": "eq", "value": "ONLINE"}
     if "point of sale" in low or re.search(r"\bpos\b", low):
@@ -460,13 +478,19 @@ def _map_leaf_phrase(clause: str) -> dict:
         op, val = _parse_operator_and_value(clause)
         return {"fact": "event.biller_category", "op": op, "value": val}
 
-    # Unknown / undefined keyword in table -> evaluates to missing (Rule Language §1.6 item 5)
+    if "source country" in low or "remittance came from" in low:
+        op, val = _parse_operator_and_value(clause)
+        return {"fact": "event.source_country", "op": op, "value": val}
+
+    if "payee's bank" in low:
+        op, val = _parse_operator_and_value(clause)
+        return {"fact": "event.counterparty.bank", "op": op, "value": val}
+
     op, val = _parse_operator_and_value(clause)
     return {"fact": "unknown.undefined_fact", "op": op, "value": val}
 
 
 def _split_top_level_and(expr: str) -> list[str]:
-    # Strip "three things come together:" / "all of these:" prefixes
     expr = re.sub(
         r"^(?:three|four|five|two)\s+things(?:\s+come\s+together)?:\s*|all of these:\s*",
         "",
@@ -480,7 +504,6 @@ def _split_top_level_and(expr: str) -> list[str]:
     in_either = 0
     in_list_literal = False
 
-    # Tokenize keeping quotes, parentheses, commas, whitespace, and words separate
     tokens = re.split(r'(\s+|"|\(|\)|,)', expr)
     for tok in tokens:
         if not tok:
@@ -498,7 +521,11 @@ def _split_top_level_and(expr: str) -> list[str]:
             elif paren_depth == 0:
                 low = tok.lower()
                 cur_str_low = "".join(cur).lower()
-                if re.search(r"(?:is one of|is none of|contains any of these)(?:\s+these|,\s*ignoring case)?:\s*$", cur_str_low):
+                if (
+                    "contains any of these" in cur_str_low
+                    or "is one of" in cur_str_low
+                    or "is none of" in cur_str_low
+                ):
                     in_list_literal = True
 
                 if low == "either":
@@ -515,16 +542,12 @@ def _split_top_level_and(expr: str) -> list[str]:
                         parts.append(piece)
                     cur = []
                 elif tok == "," and in_either == 0 and not in_list_literal:
-                    # Do not split before ", ignoring case"
                     piece = "".join(cur).strip().rstrip(",")
                     if piece:
                         parts.append(piece)
                     cur = []
                 else:
-                    if tok == "," and "".join(cur).lower().endswith("contains any of these"):
-                        cur.append(tok)
-                    else:
-                        cur.append(tok)
+                    cur.append(tok)
             else:
                 cur.append(tok)
         else:
@@ -533,20 +556,24 @@ def _split_top_level_and(expr: str) -> list[str]:
     last = "".join(cur).strip().rstrip(",")
     if last:
         parts.append(last)
-
-    # Re-merge accidental split on "contains any of these" + "ignoring case: ..."
-    merged = []
-    for p in parts:
-        if merged and p.lower().startswith("ignoring case:"):
-            merged[-1] = merged[-1] + ", " + p
-        else:
-            merged.append(p)
-    return merged
+    return parts
 
 
 def _parse_condition_expr(expr: str) -> dict:
     expr = expr.strip().rstrip(".")
     low = expr.lower()
+
+    m_group_not = re.match(
+        r"^it is not the case that\s+((?:both|either|all of these:|any one of these:).+)$",
+        expr,
+        flags=re.IGNORECASE,
+    )
+    if m_group_not:
+        return {"not": _parse_condition_expr(m_group_not.group(1))}
+
+    and_parts = _split_top_level_and(expr)
+    if len(and_parts) > 1:
+        return {"all": [_parse_condition_expr(p) for p in and_parts]}
 
     if low.startswith("it is not the case that "):
         return {"not": _parse_condition_expr(expr[len("it is not the case that ") :])}
@@ -556,12 +583,6 @@ def _parse_condition_expr(expr: str) -> dict:
         subs = [s.strip() for s in re.split(r",\s*or\s+|;\s*|\s+or\s+", body) if s.strip()]
         return {"any": [_parse_condition_expr(s) for s in subs]}
 
-    # Check top-level "and" / comma-separated list
-    and_parts = _split_top_level_and(expr)
-    if len(and_parts) > 1:
-        return {"all": [_parse_condition_expr(p) for p in and_parts]}
-
-    # Check "either X or Y"
     m_either = re.match(r"^(?:on top of both of those\s+)?either\s+(.+?)\s+or\s+(.+)$", expr, flags=re.IGNORECASE)
     if m_either:
         return {
@@ -571,7 +592,6 @@ def _parse_condition_expr(expr: str) -> dict:
             ]
         }
 
-    # Clean leading connector filler
     cleaned = re.sub(r"^(?:on top of both of those|both)\s+", "", expr, flags=re.IGNORECASE).strip()
     return _map_leaf_phrase(cleaned)
 
@@ -592,9 +612,6 @@ def compile_rule_deterministic(rule_obj: dict) -> dict:
     return validate_compiled_rule(compiled)
 
 
-# ---------------------------------------------------------------------------
-# Optional Gemini 2.5 Flash Compiler (when GEMINI_API_KEY is configured)
-# ---------------------------------------------------------------------------
 SYSTEM_PROMPT = """You are the Night Watch Rule Language compiler for Byte City Bank.
 Convert each English fraud rule into a JSON object matching:
 {
@@ -665,7 +682,6 @@ async def compile_ruleset(ruleset_raw: dict) -> dict:
 
         compiled_rules.append(compiled)
 
-    # Sort by (priority, id) ascending per Rule Language §1.2
     compiled_rules.sort(key=lambda x: (x["priority"], x["id"]))
 
     referenced_facts: set[str] = set()
