@@ -3,11 +3,35 @@ from datetime import datetime, date
 from typing import Any, Optional
 from app.constants import (
     DHAKA_TZ,
+    MONEY_TYPES,
     MONEY_OUT_TYPES,
     BUILTIN_FACTS,
     ALL_FEATURES,
 )
 from app.validation import is_strict_int, is_strict_bool, is_strict_str
+
+
+CUSTOMER_EVENT_TYPES = MONEY_TYPES | {"LOGIN", "SIM_SWAP", "DEVICE_CHANGE", "PASSWORD_RESET", "BENEFICIARY_ADD"}
+CUSTOMER_FIELDS = {
+    "customer.id", "customer.segment", "customer.age_band", "customer.account_age_days",
+    "customer.last_active_days", "customer.avg_monthly_out", "customer.home_geo",
+}
+EVENT_SPECIFIC_FIELDS = {
+    "TRANSFER": {
+        "geo", "device_id", "rail", "memo", "counterparty.account_id",
+        "counterparty.bank", "counterparty.name", "counterparty.first_seen",
+    },
+    "MFS_CASHOUT": {"geo", "memo", "agent_id"},
+    "CARD_TXN": {"card_id", "merchant.id", "merchant.category", "merchant.country", "entry_mode"},
+    "BILL_PAY": {"biller_category"},
+    "SALARY_CREDIT": {"source"},
+    "REMITTANCE_IN": {"source_country"},
+    "LOGIN": {"device_id", "geo", "success"},
+    "DEVICE_CHANGE": {"old_device_id", "new_device_id"},
+    "PASSWORD_RESET": {"device_id", "method"},
+    "BENEFICIARY_ADD": {"beneficiary.account_id", "beneficiary.bank", "beneficiary.name"},
+    "ANALYST_VERDICT": {"ref_seq", "verdict"},
+}
 
 
 def parse_ts(ts_str: str) -> datetime:
@@ -42,7 +66,15 @@ def compute_fact_or_feature(
 
     # 1. Event fields: event.<path>
     if name.startswith("event."):
-        return get_nested_value(event, name[6:])
+        path = name[6:]
+        if (
+            path == "type"
+            or path in EVENT_SPECIFIC_FIELDS.get(etype, ())
+            or (etype in MONEY_TYPES and path in {"amount", "account_id"})
+            or (etype in CUSTOMER_EVENT_TYPES and path in CUSTOMER_FIELDS)
+        ):
+            return get_nested_value(event, path)
+        return None
 
     # 2. Built-in facts
     if name in BUILTIN_FACTS:
@@ -58,12 +90,13 @@ def compute_fact_or_feature(
             return cur_dhaka.hour
 
         if name == "txn.geo_is_home":
-            if etype not in MONEY_OUT_TYPES or "geo" not in event or event["geo"] is None:
+            if etype not in MONEY_OUT_TYPES or "geo" not in EVENT_SPECIFIC_FIELDS.get(etype, ()):
                 return None
+            geo = event.get("geo")
             home_geo = get_nested_value(event, "customer.home_geo")
-            if home_geo is None:
+            if geo is None or home_geo is None:
                 return None
-            return event["geo"] == home_geo
+            return geo == home_geo
 
         if name == "txn.amount_pct_of_monthly_avg":
             if etype not in MONEY_OUT_TYPES:

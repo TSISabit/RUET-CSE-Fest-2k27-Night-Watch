@@ -90,8 +90,9 @@ class NightWatchEngine:
                     return 409, {"error": "PAYLOAD_MISMATCH"}
 
                 # Compile initial ruleset
+                ruleset_raw = event["config"]["rules"]
                 try:
-                    compiled = await compile_ruleset(event["config"]["rules"])
+                    compiled = await compile_ruleset(ruleset_raw)
                     session.active_ruleset = compiled
                     status, body = 200, {
                         "decision": "ACK",
@@ -100,7 +101,11 @@ class NightWatchEngine:
                         "actions": [],
                     }
                 except CompilationError:
-                    session.active_ruleset = None
+                    session.active_ruleset = {
+                        "default": ruleset_raw.get("default", {"decision": "APPROVE", "reason": "NONE"}),
+                        "rules": [],
+                        "referenced_facts": [],
+                    }
                     status, body = 422, {"error": "COMPILATION_FAILED"}
 
                 session.processed[1] = (p_str, status, body)
@@ -201,6 +206,10 @@ class NightWatchEngine:
         seq = event["seq"]
         etype = event["type"]
         ev_ts = parse_ts(event["ts"])
+
+        # Check when the sequence becomes executable, including buffered deliveries.
+        if session.history and ev_ts <= session.history[-1][0]:
+            return 400, {"error": "INVALID_FIELD"}
 
         # Non-money events
         if etype not in MONEY_TYPES:

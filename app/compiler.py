@@ -1,11 +1,9 @@
-import os
 import re
-import json
-import httpx
 from typing import Any
 from app.constants import (
     VALID_DECISIONS,
     VALID_REASONS,
+    VALID_RAILS,
     BUILTIN_FACTS,
     ALL_FEATURES,
 )
@@ -16,6 +14,66 @@ class CompilationError(Exception):
 
 
 VALID_OPS = {"eq", "neq", "gt", "gte", "lt", "lte", "in", "not_in", "contains_any", "is_missing"}
+QUOTED_VALUE = re.compile(r'"[^"]*"')
+LOOKBACK_WINDOW = re.compile(
+    r"\b(?:in|during)\s+(?:(?:the|last|past|previous|prior)\s+)*(\d+)\s+minutes\b(?!\s+ago\b)"
+    r"|\b(\d+)\s+minutes\s+(?:before|preceding)\b"
+)
+SMALL_CARD_AMOUNT = re.compile(
+    r"\b(?:amounts?\s+(?:(?:is|are|of|was|were)\s+)?"
+    r"(?:(?:at most|no more than)\s+100(?:\s+taka)?|100(?:\s+taka)?\s+or less)"
+    r"|(?:at most|no more than)\s+100\s+taka|100\s+taka\s+or less)\b",
+    flags=re.IGNORECASE,
+)
+LARGE_DEVICE_AMOUNT = re.compile(
+    r"\b(?:amounts?\s+(?:(?:is|are|of|was|were)\s+)?"
+    r"(?:at least\s+10000(?:\s+taka)?|10000(?:\s+taka)?\s+or more)"
+    r"|at least\s+10000\s+taka|10000\s+taka\s+or more)\b",
+    flags=re.IGNORECASE,
+)
+ENTRY_MODE_VALUES = {
+    "online": "ONLINE",
+    "pos": "POS",
+    "point of sale": "POS",
+    "point-of-sale": "POS",
+}
+RAIL_VALUES = {rail.lower(): rail for rail in sorted(VALID_RAILS)}
+RAIL_ALIAS = r"\b(?:" + "|".join(RAIL_VALUES) + r")\b"
+DISTINCT = re.compile(r"\b(?:different|distinct)\b")
+DISTINCT_DEVICE_VALUE = re.compile(
+    r"\b(?:different|distinct)\s+(?:values of (?:the )?)?(?P<value>customers?|devices?)\b"
+)
+CURRENT_TRANSFER = r"(?:this|the current)\s+transfer"
+TRANSFER_WINDOW_SCOPE = re.compile(
+    rf"\b(?:(?P<excluded>(?:excluding|not\s+(?:including|counting))\s+{CURRENT_TRANSFER}"
+    rf"|{CURRENT_TRANSFER}\s+(?:does not count|doesn't count|is excluded))"
+    rf"|(?:including|counting)\s+{CURRENT_TRANSFER}"
+    rf"|{CURRENT_TRANSFER}\s+(?:also counts|counts too|is included))\b"
+)
+INCLUDES_CURRENT_PAYMENT = re.compile(
+    r"\b(?:(?<!not )(?:including|counting) (?:this|the current) (?:event|payment|transaction)"
+    r"|(?:this|the current) (?:event|payment|transaction) (?:also counts|counts too|is included))\b"
+)
+
+
+def _mask_quoted_values(text: str) -> str:
+    """Keep offsets the same so matches can be sliced from the original wording."""
+    return QUOTED_VALUE.sub(lambda match: "\0" * len(match[0]), text)
+
+
+def _split_unquoted(text: str, separator: str) -> list[str]:
+    parts = []
+    start = 0
+    for match in re.finditer(separator, _mask_quoted_values(text), flags=re.IGNORECASE):
+        parts.append(text[start:match.start()])
+        start = match.end()
+    parts.append(text[start:])
+    return parts
+
+
+def _lookback_minutes(wording: str) -> int | None:
+    match = LOOKBACK_WINDOW.search(wording)
+    return int(match[1] or match[2]) if match else None
 
 
 def collect_referenced_facts(cond: dict, out: set[str]) -> None:
@@ -76,7 +134,7 @@ def _validate_cond(cond: dict) -> None:
 
 
 def _parse_outcome(text: str) -> tuple[dict, bool]:
-    low = text.lower()
+    low = _mask_quoted_values(text).lower().replace("’", "'")
     if "decline it" in low or re.search(r"\bdecline\b", low):
         decision = "DECLINE"
     elif "hold it" in low or re.search(r"\bhold\b", low):
@@ -113,7 +171,7 @@ def _parse_outcome(text: str) -> tuple[dict, bool]:
 
 
 def _extract_condition_text(text: str) -> str:
-    parts = [p.strip() for p in re.split(r"\.\s+", text.strip()) if p.strip()]
+    parts = [p.strip() for p in _split_unquoted(text.strip(), r"\.\s+") if p.strip()]
     cond_parts = []
     for p in parts:
         pl = p.lower()
@@ -127,52 +185,68 @@ def _extract_condition_text(text: str) -> str:
             continue
         cond_parts.append(p)
     joined = " ".join(cond_parts)
+    wording = _mask_quoted_values(joined)
 
     m = re.match(
         r"^(?:if|when)\s+(.+?)(?:,\s*then\s+|,\s*)(?:approve|hold|decline)\s+it\b.*$",
-        joined,
+        wording,
         flags=re.IGNORECASE,
     )
     if m:
-        return m.group(1).strip()
+        return joined[m.start(1):m.end(1)].strip()
 
     m = re.match(
         r"^(?:approve|hold|decline)\s+it\b.+?\b(?:when|if)\s+(.+?)$",
-        joined,
+        wording,
         flags=re.IGNORECASE,
     )
     if m:
-        return m.group(1).strip()
+        condition = joined[m.start(1):m.end(1)].strip()
+        suffix = re.search(
+            r"(?:\s*,\s*|\s+)(?:and\s+)?"
+            r"(?:keep checking the rest|(?:don['’]t|do not) check any further rules)\.?$",
+            _mask_quoted_values(condition),
+            flags=re.IGNORECASE,
+        )
+        return condition[:suffix.start()].rstrip(" ,") if suffix else condition
 
     return joined
 
 
-def _parse_operator_and_value(clause: str) -> tuple[str, Any]:
-    low = clause.lower()
+def _parse_list_value(item: str, enum_values: dict[str, str] | None = None) -> Any:
+    item = re.sub(r"^the (?:number|string|boolean)\s+", "", item.strip(), flags=re.IGNORECASE)
+    if QUOTED_VALUE.fullmatch(item):
+        return item[1:-1]
+    number = re.fullmatch(r"(-?\d+)(?:\s+(?:taka|minutes|days|times))?", item, flags=re.IGNORECASE)
+    if number:
+        return int(number[1])
+    low = item.lower()
+    if enum_values and low in enum_values:
+        return enum_values[low]
+    return {"true": True, "false": False, "null": None}.get(low, item)
+
+
+def _parse_operator_and_value(clause: str, enum_values: dict[str, str] | None = None) -> tuple[str, Any]:
+    wording = _mask_quoted_values(clause)
+    low = wording.lower()
 
     if "is missing or null" in low or "is missing" in low:
         return "is_missing", None
 
-    m_ca = re.search(r"contains any of these(?:,\s*ignoring case)?:\s*(.+)$", clause, flags=re.IGNORECASE)
+    m_ca = re.search(r"contains any of these(?:,\s*ignoring case)?:\s*", wording, flags=re.IGNORECASE)
     if m_ca:
-        raw = m_ca.group(1).strip().rstrip(".")
-        if "empty list" in raw.lower():
-            return "contains_any", []
-        items = re.findall(r'"([^"]*)"', raw)
-        return "contains_any", items
+        return "contains_any", [match[0][1:-1] for match in QUOTED_VALUE.finditer(clause, m_ca.end())]
 
-    m_in = re.search(r"\b(is one of|is none of)(?:\s+these)?:\s*(.+)$", clause, flags=re.IGNORECASE)
+    m_in = re.search(
+        r"\b(is one of|is none of)(?:\s+these)?(?:\s*:\s*|\s+)", wording, flags=re.IGNORECASE
+    )
     if m_in:
-        op = "in" if "one" in m_in.group(1).lower() else "not_in"
-        raw = m_in.group(2).strip().rstrip(".")
-        if "empty list" in raw.lower():
+        op = "in" if m_in[1].lower() == "is one of" else "not_in"
+        raw = clause[m_in.end():].strip().rstrip(".")
+        if "empty list" in _mask_quoted_values(raw).lower():
             return op, []
-        if '"' in raw:
-            return op, re.findall(r'"([^"]*)"', raw)
-        nums = re.findall(r"-?\d+", raw)
-        if nums:
-            return op, [int(x) for x in nums]
-        return op, [x.strip() for x in raw.split(",") if x.strip()]
+        items = _split_unquoted(raw, r"\s*,\s*(?:(?:and|or)\s+)?|\s+(?:and|or)\s+")
+        return op, [_parse_list_value(item, enum_values) for item in items if item.strip()]
 
     m_gte = re.search(
         r"(?:at least|or more)\s+(-?\d+)|(-?\d+)\s+(?:taka\s+|minutes\s+(?:ago\s+)?|days\s+(?:ago\s+)?|times\s+)?or more",
@@ -199,34 +273,38 @@ def _parse_operator_and_value(clause: str) -> tuple[str, Any]:
         return "lt", int(m_lt.group(1))
 
     m_num_type = re.search(r"the number\s+(-?\d+)", low)
-    m_str_type = re.search(r'the string\s+"([^"]*)"', clause)
-
     is_neq = ("is not equal to" in low) or ("is something other than" in low) or ("is not " in low)
     op = "neq" if is_neq else "eq"
 
     if m_num_type:
         return op, int(m_num_type.group(1))
-    if m_str_type:
-        return op, m_str_type.group(1)
-
-    m_quote = re.search(r'"([^"]*)"', clause)
+    m_quote = QUOTED_VALUE.search(clause)
     if m_quote:
-        return op, m_quote.group(1)
+        return op, m_quote[0][1:-1]
 
     if re.search(r"\btrue\b", low):
         return op, True
     if re.search(r"\bfalse\b", low):
         return op, False
+    if re.search(r"\bnull\b", low):
+        return op, None
 
-    m_eq_num = re.search(r"(?:equals|equal to|is)\s+(-?\d+)\b", low)
+    m_eq_num = re.search(r"\b(?:equals|equal to|is something other than|is)\s+(-?\d+)\b", low)
     if m_eq_num:
         return op, int(m_eq_num.group(1))
+
+    if enum_values:
+        for alias, value in enum_values.items():
+            if re.search(rf"\b{re.escape(alias)}\b", low):
+                return op, value
 
     return "eq", True
 
 
 def _map_leaf_phrase(clause: str) -> dict:
-    low = clause.lower().strip()
+    wording = _mask_quoted_values(clause)
+    low = wording.lower().replace("’", "'").strip()
+    sums_amounts = bool(re.search(r"\b(?:sum|total)\b", low)) and "total number" not in low
 
     if "all of an empty list of conditions" in low:
         return {"all": []}
@@ -247,10 +325,14 @@ def _map_leaf_phrase(clause: str) -> dict:
         op, val = _parse_operator_and_value(clause)
         return {"fact": "f.mins_since_sim_swap", "op": op, "value": val}
 
-    if "never paid before" in low or ("payee" in low and "new" in low):
+    new_payee = "never paid before" in low or ("payee" in low and "new" in low)
+    if new_payee and "transfer" in low and sums_amounts:
         op, val = _parse_operator_and_value(clause)
-        if "never paid before" in low and "number" not in low and "string" not in low:
-            return {"fact": "counterparty.is_new", "op": "eq", "value": True}
+        fact = "f.out_new_sum_90m" if _lookback_minutes(low) == 90 else "unknown.undefined_fact"
+        return {"fact": fact, "op": op, "value": val}
+
+    if new_payee:
+        op, val = _parse_operator_and_value(clause)
         return {"fact": "counterparty.is_new", "op": op, "value": val}
 
     if "confirmed" in low and "fraud" in low:
@@ -273,30 +355,49 @@ def _map_leaf_phrase(clause: str) -> dict:
         "transfers" in low and "mfs cash-outs" in low and "card payments" in low and "bill payments" in low
     ):
         op, val = _parse_operator_and_value(clause)
-        if "sum" in low or "total" in low:
-            if "including this" in low or "also counts" in low:
-                return {"fact": "f.out_sum_30m_inc", "op": op, "value": val}
-            for w in (15, 30, 60, 90):
-                if f"{w} minutes" in low:
-                    return {"fact": f"f.out_sum_{w}m", "op": op, "value": val}
-        if "minutes" in low and ("since" in low or "last" in low or "latest" in low):
-            return {"fact": "f.mins_since_out", "op": op, "value": val}
-        for w in (10, 15, 20, 25, 30):
-            if f"{w} minutes" in low:
-                return {"fact": f"f.out_count_{w}m", "op": op, "value": val}
-        if "60 minutes" in low:
-            return {"fact": "f.out_cnt_60m", "op": op, "value": val}
+        window = _lookback_minutes(low)
+        fact = "unknown.undefined_fact"
+        if sums_amounts:
+            if INCLUDES_CURRENT_PAYMENT.search(low):
+                if window == 30:
+                    fact = "f.out_sum_30m_inc"
+            elif window in (15, 30, 60, 90):
+                fact = f"f.out_sum_{window}m"
+        elif window in (10, 15, 20, 25, 30):
+            fact = f"f.out_count_{window}m"
+        elif window == 60:
+            fact = "f.out_cnt_60m"
+        elif window is None and re.search(r"\b(?:since|last|latest)\b", low):
+            fact = "f.mins_since_out"
+        return {"fact": fact, "op": op, "value": val}
+
+    if sums_amounts and all(word in low for word in ("amount", "transfer", "login", "customer")):
+        op, val = _parse_operator_and_value(clause)
+        fact = "f.cust_amt_60m" if _lookback_minutes(low) == 60 else "unknown.undefined_fact"
+        return {"fact": fact, "op": op, "value": val}
 
     if "failed to log in" in low or ("failed login" in low):
         op, val = _parse_operator_and_value(clause)
-        if "device" in low and "30 minutes" in low:
-            return {"fact": "f.dev_fail_30m", "op": op, "value": val}
-        if "25 minutes" in low:
-            return {"fact": "f.failed_25m", "op": op, "value": val}
-        for w in (20, 30, 45, 60):
-            if f"{w} minutes" in low:
-                return {"fact": f"f.failed_logins_{w}m", "op": op, "value": val}
-        return {"fact": "f.mins_since_fail", "op": op, "value": val}
+        window = _lookback_minutes(low)
+        fact = "unknown.undefined_fact"
+        if window is None:
+            if re.search(r"\b(?:since|last|latest)\b", low) or re.search(r"\bminutes ago\b", low):
+                fact = "f.mins_since_fail"
+        elif "device" in low:
+            if window == 30:
+                fact = "f.dev_fail_30m"
+        elif window == 25:
+            fact = "f.failed_25m"
+        elif window in (20, 30, 45, 60):
+            fact = f"f.failed_logins_{window}m"
+        return {"fact": fact, "op": op, "value": val}
+
+    distinct_device_value = DISTINCT_DEVICE_VALUE.search(low)
+    if distinct_device_value and "device" in low and _lookback_minutes(low) == 60:
+        op, val = _parse_operator_and_value(clause)
+        value = distinct_device_value["value"]
+        fact = "f.dev_people_60m" if value.startswith("customer") else "f.devices_60m"
+        return {"fact": fact, "op": op, "value": val}
 
     if ("login" in low or "logged in" in low) and "minutes" in low:
         op, val = _parse_operator_and_value(clause)
@@ -314,7 +415,7 @@ def _map_leaf_phrase(clause: str) -> dict:
             return {"fact": "f.new_device", "op": op, "value": val}
         return {"fact": "f.mins_since_device_change", "op": op, "value": val}
 
-    if "different" in low and "agent" in low and "90 minutes" in low:
+    if DISTINCT.search(low) and "agent" in low and _lookback_minutes(low) == 90:
         op, val = _parse_operator_and_value(clause)
         return {"fact": "f.agents_90m", "op": op, "value": val}
 
@@ -322,22 +423,32 @@ def _map_leaf_phrase(clause: str) -> dict:
         op, val = _parse_operator_and_value(clause)
         return {"fact": "f.bills_20m", "op": op, "value": val}
 
-    if "card payment" in low:
+    if "card payment" in low and (window := _lookback_minutes(low)) is not None:
+        if re.search(r"\b(?:merchant|online|pos|point[- ]of[- ]sale|entry mode)\b", low):
+            op, val = _parse_operator_and_value(clause)
+            return {"fact": "unknown.undefined_fact", "op": op, "value": val}
+        small_amount = SMALL_CARD_AMOUNT.search(wording)
+        if small_amount:
+            # This comparison filters historical payments. A separate comparison tests the count.
+            count_clause = clause[:small_amount.start()] + clause[small_amount.end():]
+            op, val = _parse_operator_and_value(count_clause)
+            fact = "f.small_card_10m" if window == 10 else "unknown.undefined_fact"
+            return {"fact": fact, "op": op, "value": val}
         op, val = _parse_operator_and_value(clause)
-        if "100" in low and "10 minutes" in low:
-            return {"fact": "f.small_card_10m", "op": op, "value": val}
         if "largest" in low:
-            if "120 minutes" in low:
-                return {"fact": "f.card_max_120m", "op": op, "value": val}
-            return {"fact": "f.card_max_30m", "op": op, "value": val}
-        if "5 minutes" in low:
-            return {"fact": "f.card_cnt_5m", "op": op, "value": val}
-        if "10 minutes" in low:
-            return {"fact": "f.card_count_10m", "op": op, "value": val}
-        if "15 minutes" in low:
-            return {"fact": "f.card_txn_15m", "op": op, "value": val}
-        if "30 minutes" in low:
-            return {"fact": "f.card_30m", "op": op, "value": val}
+            fact = {30: "f.card_max_30m", 120: "f.card_max_120m"}.get(window)
+        else:
+            fact = {5: "f.card_cnt_5m", 10: "f.card_count_10m",
+                    15: "f.card_txn_15m", 30: "f.card_30m"}.get(window)
+        return {"fact": fact or "unknown.undefined_fact", "op": op, "value": val}
+
+    if "device" in low and "transfer" in low and "mfs cash-out" in low and _lookback_minutes(low) == 60:
+        amount_filter = LARGE_DEVICE_AMOUNT.search(wording)
+        if amount_filter:
+            # The amount filter selects historical events. The other comparison tests their count.
+            count_clause = clause[:amount_filter.start()] + clause[amount_filter.end():]
+            op, val = _parse_operator_and_value(count_clause)
+            return {"fact": "f.dev_big_60m", "op": op, "value": val}
 
     if "mfs cash-out" in low:
         op, val = _parse_operator_and_value(clause)
@@ -348,32 +459,21 @@ def _map_leaf_phrase(clause: str) -> dict:
         if "10 minutes" in low:
             return {"fact": "f.cashouts_10m", "op": op, "value": val}
 
-    if "different" in low and ("sender" in low or "account" in low) and "payee" in low:
+    if DISTINCT.search(low) and ("sender" in low or "account" in low) and "payee" in low:
         op, val = _parse_operator_and_value(clause)
-        if "15 minutes" in low:
-            return {"fact": "f.senders_15m", "op": op, "value": val}
-        if "30 minutes" in low:
-            return {"fact": "f.cp_senders_30m", "op": op, "value": val}
-        if "60 minutes" in low:
-            if "does not count" in low or "earlier" in low:
-                return {"fact": "f.payers_60m", "op": op, "value": val}
-            return {"fact": "f.senders_to_cp_60m", "op": op, "value": val}
-
-    if "different" in low and "customer" in low and "device" in low and "60 minutes" in low:
-        op, val = _parse_operator_and_value(clause)
-        return {"fact": "f.dev_people_60m", "op": op, "value": val}
-
-    if "different" in low and "device" in low and "60 minutes" in low:
-        op, val = _parse_operator_and_value(clause)
-        return {"fact": "f.devices_60m", "op": op, "value": val}
-
-    if "10000" in low and "device" in low and "60 minutes" in low:
-        op, val = _parse_operator_and_value(clause)
-        return {"fact": "f.dev_big_60m", "op": op, "value": val}
-
-    if "new payee" in low and "90 minutes" in low:
-        op, val = _parse_operator_and_value(clause)
-        return {"fact": "f.out_new_sum_90m", "op": op, "value": val}
+        window = _lookback_minutes(low)
+        scope = TRANSFER_WINDOW_SCOPE.search(low)
+        excludes_current = scope["excluded"] is not None if scope else (
+            "does not count" in low or "earlier" in low
+        )
+        if window == 60:
+            fact = "f.payers_60m" if excludes_current else "f.senders_to_cp_60m"
+            return {"fact": fact, "op": op, "value": val}
+        if window in (15, 30):
+            fact = {15: "f.senders_15m", 30: "f.cp_senders_30m"}[window]
+            if scope and excludes_current:
+                fact = "unknown.undefined_fact"
+            return {"fact": fact, "op": op, "value": val}
 
     if "largest" in low and "transfer" in low and "60 minutes" in low:
         op, val = _parse_operator_and_value(clause)
@@ -387,13 +487,24 @@ def _map_leaf_phrase(clause: str) -> dict:
             return {"fact": "f.last_memo", "op": op, "value": val}
         return {"fact": "event.memo", "op": op, "value": val}
 
-    if "percent" in low or "monthly" in low:
+    if "percent" in low or "%" in low:
         op, val = _parse_operator_and_value(clause)
         return {"fact": "txn.amount_pct_of_monthly_avg", "op": op, "value": val}
+
+    if "average monthly outgoing" in low:
+        op, val = _parse_operator_and_value(clause)
+        return {"fact": "event.customer.avg_monthly_out", "op": op, "value": val}
 
     if "hour" in low and "dhaka" in low:
         op, val = _parse_operator_and_value(clause)
         return {"fact": "txn.hour", "op": op, "value": val}
+
+    if re.match(
+        r"^(?:(?:the|this) )?customer's (?:home|usual) (?:city|district|place|geo)\b",
+        low,
+    ):
+        op, val = _parse_operator_and_value(clause)
+        return {"fact": "event.customer.home_geo", "op": op, "value": val}
 
     if "home" in low and ("city" in low or "district" in low or "place" in low or "geo" in low):
         op, val = _parse_operator_and_value(clause)
@@ -408,26 +519,22 @@ def _map_leaf_phrase(clause: str) -> dict:
         return {"fact": "event.amount", "op": op, "value": val}
 
     # Generic event type phrases
-    if re.search(r"\bit(?:'s| is) a transfer\b", low):
+    if re.search(r"\b(?:it|this)(?:'s| is) a transfer\b", low):
         return {"fact": "event.type", "op": "eq", "value": "TRANSFER"}
-    if re.search(r"\bit(?:'s| is) an? mfs cash-out\b", low):
+    if re.search(r"\b(?:it|this)(?:'s| is) an? mfs cash-out\b", low):
         return {"fact": "event.type", "op": "eq", "value": "MFS_CASHOUT"}
-    if re.search(r"\bit(?:'s| is) a card payment\b", low):
+    if re.search(r"\b(?:it|this)(?:'s| is) a card payment\b", low):
         return {"fact": "event.type", "op": "eq", "value": "CARD_TXN"}
-    if re.search(r"\bit(?:'s| is) a bill payment\b", low):
+    if re.search(r"\b(?:it|this)(?:'s| is) a bill payment\b", low):
         return {"fact": "event.type", "op": "eq", "value": "BILL_PAY"}
-    if re.search(r"\bit(?:'s| is) a salary credit\b", low):
+    if re.search(r"\b(?:it|this)(?:'s| is) a salary credit\b", low):
         return {"fact": "event.type", "op": "eq", "value": "SALARY_CREDIT"}
-    if re.search(r"\bit(?:'s| is) an incoming remittance\b", low):
+    if re.search(r"\b(?:it|this)(?:'s| is) an incoming remittance\b", low):
         return {"fact": "event.type", "op": "eq", "value": "REMITTANCE_IN"}
 
-    if "rail" in low:
-        op, val = _parse_operator_and_value(clause)
+    if "rail" in low or re.search(RAIL_ALIAS, low):
+        op, val = _parse_operator_and_value(clause, RAIL_VALUES)
         return {"fact": "event.rail", "op": op, "value": val}
-    for rail in ("NPSB", "BEFTN", "RTGS", "INTERNAL"):
-        if rail.lower() in low:
-            op, _ = _parse_operator_and_value(clause)
-            return {"fact": "event.rail", "op": op if op in {"eq", "neq"} else "eq", "value": rail}
 
     if "segment" in low:
         op, val = _parse_operator_and_value(clause)
@@ -451,7 +558,7 @@ def _map_leaf_phrase(clause: str) -> dict:
             return {"fact": "event.customer.age_band", "op": "eq", "value": band}
 
     if "entry mode" in low:
-        op, val = _parse_operator_and_value(clause)
+        op, val = _parse_operator_and_value(clause, ENTRY_MODE_VALUES)
         return {"fact": "event.entry_mode", "op": op, "value": val}
     if "online" in low:
         return {"fact": "event.entry_mode", "op": "eq", "value": "ONLINE"}
@@ -482,6 +589,10 @@ def _map_leaf_phrase(clause: str) -> dict:
         op, val = _parse_operator_and_value(clause)
         return {"fact": "event.source_country", "op": op, "value": val}
 
+    if re.search(r"\b(?:payee|counterparty)(?:'s)? name\b|\bname of the (?:payee|counterparty)\b", low):
+        op, val = _parse_operator_and_value(clause)
+        return {"fact": "event.counterparty.name", "op": op, "value": val}
+
     if "payee's bank" in low:
         op, val = _parse_operator_and_value(clause)
         return {"fact": "event.counterparty.bank", "op": op, "value": val}
@@ -490,9 +601,9 @@ def _map_leaf_phrase(clause: str) -> dict:
     return {"fact": "unknown.undefined_fact", "op": op, "value": val}
 
 
-def _split_top_level_and(expr: str) -> list[str]:
+def _split_condition_group(expr: str, conjunction: str = "and", *, first_only: bool = False) -> list[str]:
     expr = re.sub(
-        r"^(?:three|four|five|two)\s+things(?:\s+come\s+together)?:\s*|all of these:\s*",
+        r"^(?:(?:three|four|five|two)\s+things(?:\s+come\s+together)?|all of these):\s*",
         "",
         expr.strip(),
         flags=re.IGNORECASE,
@@ -501,11 +612,11 @@ def _split_top_level_and(expr: str) -> list[str]:
     cur = []
     in_quotes = False
     paren_depth = 0
-    in_either = 0
+    nested_conjunctions = []
     in_list_literal = False
 
-    tokens = re.split(r'(\s+|"|\(|\)|,)', expr)
-    for tok in tokens:
+    tokens = re.split(r'(\s+|"|\(|\)|,|;)', expr)
+    for i, tok in enumerate(tokens):
         if not tok:
             continue
         if tok == '"':
@@ -520,6 +631,10 @@ def _split_top_level_and(expr: str) -> list[str]:
                 cur.append(tok)
             elif paren_depth == 0:
                 low = tok.lower()
+                if low not in {"either", "both", "and", "or", ",", ";"}:
+                    cur.append(tok)
+                    continue
+
                 cur_str_low = "".join(cur).lower()
                 if (
                     "contains any of these" in cur_str_low
@@ -528,22 +643,53 @@ def _split_top_level_and(expr: str) -> list[str]:
                 ):
                     in_list_literal = True
 
-                if low == "either":
-                    in_either += 1
+                rest = "".join(tokens[i + 1:]).lstrip()
+                # Commas may set off the current-transfer qualifier inside one comparison.
+                if tok == "," and (
+                    TRANSFER_WINDOW_SCOPE.match(rest.lower().replace("’", "'"))
+                    or (
+                        TRANSFER_WINDOW_SCOPE.search(cur_str_low.replace("’", "'"))
+                        and re.match(r"(?:is|equals|are)\b", rest, flags=re.IGNORECASE)
+                    )
+                ):
+                    cur.append(tok)
+                    continue
+                if low == "or" and re.match(r"(?:more|less)\b(?!\s+than\b)", rest, flags=re.IGNORECASE):
+                    # Numeric boundaries such as "60 minutes ago or less" stay in the leaf.
+                    cur.append(tok)
+                    continue
+                if in_list_literal and low not in {"either", "both"}:
+                    follows_list_value = re.match(
+                        r'"|-?\d|true\b|false\b|null\b|(?:and|or)\s+|'
+                        r'online\b|pos\b|point[- ]of[- ]sale\b|'
+                        rf'{RAIL_ALIAS}|'
+                        r'(?:the )?(?:number\s+-?\d|string\s+"|boolean\s+(?:true|false)\b)',
+                        rest, flags=re.IGNORECASE,
+                    )
+                    if follows_list_value or (tok == "," and not rest.lower().startswith("the ")):
+                        cur.append(tok)
+                        continue
+                starts_both_group = low == "both" and not re.match(
+                    r"(?:of|ends)\b", rest, flags=re.IGNORECASE
+                )
+                if low == "either" or starts_both_group:
+                    nested_conjunctions.append("or" if low == "either" else "and")
                     in_list_literal = False
                     cur.append(tok)
-                elif low == "or" and in_either > 0:
-                    in_either -= 1
+                elif nested_conjunctions and low == nested_conjunctions[-1]:
+                    nested_conjunctions.pop()
                     cur.append(tok)
-                elif low == "and" and in_either == 0:
+                elif not nested_conjunctions and (
+                    low == conjunction or (not first_only and tok in {",", ";"})
+                ):
+                    if re.match(r"which is (?:always|never) true\b", rest, flags=re.IGNORECASE):
+                        cur.append(tok)
+                        continue
                     in_list_literal = False
-                    piece = "".join(cur).strip().rstrip(",")
+                    piece = "".join(cur).strip().rstrip(",;")
                     if piece:
-                        parts.append(piece)
-                    cur = []
-                elif tok == "," and in_either == 0 and not in_list_literal:
-                    piece = "".join(cur).strip().rstrip(",")
-                    if piece:
+                        if first_only:
+                            return [piece, rest]
                         parts.append(piece)
                     cur = []
                 else:
@@ -563,6 +709,14 @@ def _parse_condition_expr(expr: str) -> dict:
     expr = expr.strip().rstrip(".")
     low = expr.lower()
 
+    empty_group = re.fullmatch(
+        r"(all|any(?: one)?) of an empty list of conditions(?: (?:are|is) met)?"
+        r"(?:,\s*which is (?:always|never) true)?",
+        low,
+    )
+    if empty_group:
+        return {"all" if empty_group[1] == "all" else "any": []}
+
     m_group_not = re.match(
         r"^it is not the case that\s+((?:both|either|all of these:|any one of these:).+)$",
         expr,
@@ -571,26 +725,23 @@ def _parse_condition_expr(expr: str) -> dict:
     if m_group_not:
         return {"not": _parse_condition_expr(m_group_not.group(1))}
 
-    and_parts = _split_top_level_and(expr)
+    if low.startswith("any one of these:"):
+        body = expr.split(":", 1)[1].strip()
+        return {"any": [_parse_condition_expr(part) for part in _split_condition_group(body, "or")]}
+
+    pair = re.match(r"^(?:on top of both of those\s+)?(either|both)\s+", low)
+    if pair:
+        group, conjunction = ("any", "or") if pair[1] == "either" else ("all", "and")
+        parts = _split_condition_group(expr[pair.end():], conjunction, first_only=True)
+        if len(parts) == 2:
+            return {group: [_parse_condition_expr(part) for part in parts]}
+
+    and_parts = _split_condition_group(expr)
     if len(and_parts) > 1:
         return {"all": [_parse_condition_expr(p) for p in and_parts]}
 
     if low.startswith("it is not the case that "):
         return {"not": _parse_condition_expr(expr[len("it is not the case that ") :])}
-
-    if low.startswith("any one of these:"):
-        body = expr.split(":", 1)[1].strip()
-        subs = [s.strip() for s in re.split(r",\s*or\s+|;\s*|\s+or\s+", body) if s.strip()]
-        return {"any": [_parse_condition_expr(s) for s in subs]}
-
-    m_either = re.match(r"^(?:on top of both of those\s+)?either\s+(.+?)\s+or\s+(.+)$", expr, flags=re.IGNORECASE)
-    if m_either:
-        return {
-            "any": [
-                _parse_condition_expr(m_either.group(1)),
-                _parse_condition_expr(m_either.group(2)),
-            ]
-        }
 
     cleaned = re.sub(r"^(?:on top of both of those|both)\s+", "", expr, flags=re.IGNORECASE).strip()
     return _map_leaf_phrase(cleaned)
@@ -612,29 +763,7 @@ def compile_rule_deterministic(rule_obj: dict) -> dict:
     return validate_compiled_rule(compiled)
 
 
-SYSTEM_PROMPT = """You are the Night Watch Rule Language compiler for Byte City Bank.
-Convert each English fraud rule into a JSON object matching:
-{
-  "when": <condition>,
-  "then": {"decision": "APPROVE"|"HOLD"|"DECLINE", "reason": "ACCOUNT_TAKEOVER"|"MULE_ACTIVITY"|"SOCIAL_ENGINEERING_SCAM"|"CARD_TESTING"|"DORMANT_REACTIVATION"|"NONE", "freeze": boolean},
-  "stop": boolean
-}
-Condition nodes:
-- {"fact": "<keyword>", "op": "eq"|"neq"|"gt"|"gte"|"lt"|"lte"|"in"|"not_in"|"contains_any"|"is_missing", "value": <val>}
-- {"all": [<cond>, ...]}
-- {"any": [<cond>, ...]}
-- {"not": <cond>}
-
-Allowed keywords ONLY:
-- event.* (event.type, event.amount, event.account_id, event.customer.id, event.customer.segment, event.customer.age_band, event.customer.account_age_days, event.customer.last_active_days, event.customer.avg_monthly_out, event.customer.home_geo, event.geo, event.device_id, event.rail, event.memo, event.counterparty.account_id, event.counterparty.bank, event.counterparty.name, event.counterparty.first_seen, event.agent_id, event.card_id, event.merchant.id, event.merchant.category, event.merchant.country, event.entry_mode, event.biller_category, event.source, event.source_country, event.success, event.old_device_id, event.new_device_id, event.method, event.beneficiary.account_id, event.beneficiary.bank, event.beneficiary.name, event.ref_seq, event.verdict)
-- Built-in: account.balance, txn.hour, txn.geo_is_home, txn.amount_pct_of_monthly_avg, counterparty.is_new, counterparty.first_seen_days, counterparty.confirmed_fraud, counterparty.mins_since_beneficiary_add
-- Features: f.agents_90m, f.bills_20m, f.card_30m, f.card_cnt_5m, f.card_count_10m, f.card_max_120m, f.card_max_30m, f.card_txn_15m, f.cash_count_60m, f.cash_max_45m, f.cashouts_10m, f.cp_senders_30m, f.cust_amt_60m, f.dev_big_60m, f.dev_fail_30m, f.dev_people_60m, f.devices_60m, f.failed_25m, f.failed_logins_20m, f.failed_logins_30m, f.failed_logins_45m, f.failed_logins_60m, f.last_memo, f.last_out_memo, f.last_reset_method, f.mins_since_device_change, f.mins_since_fail, f.mins_since_login, f.mins_since_out, f.mins_since_reset, f.mins_since_sim_swap, f.new_device, f.out_cnt_60m, f.out_count_10m, f.out_count_15m, f.out_count_20m, f.out_count_25m, f.out_count_30m, f.out_new_sum_90m, f.out_sum_30m_inc, f.out_sum_15m, f.out_sum_30m, f.out_sum_60m, f.out_sum_90m, f.payers_60m, f.senders_15m, f.senders_to_cp_60m, f.small_card_10m, f.tr_max_60m.
-If a rule mentions anything not in this table, use "unknown.undefined_fact".
-Return ONLY valid JSON."""
-
-
 async def compile_ruleset(ruleset_raw: dict) -> dict:
-    api_key = os.getenv("GEMINI_API_KEY", "").strip()
     compiled_rules = []
 
     for r in ruleset_raw.get("rules", []):
@@ -651,36 +780,7 @@ async def compile_ruleset(ruleset_raw: dict) -> dict:
             )
             continue
 
-        compiled = None
-        if api_key:
-            try:
-                url = f"https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash:generateContent?key={api_key}"
-                payload = {
-                    "systemInstruction": {"parts": [{"text": SYSTEM_PROMPT}]},
-                    "contents": [{"parts": [{"text": r["text"]}]}],
-                    "generationConfig": {
-                        "responseMimeType": "application/json",
-                        "temperature": 0.0,
-                        "thinkingConfig": {"thinkingBudget": 0},
-                    },
-                }
-                async with httpx.AsyncClient(timeout=3.5) as client:
-                    resp = await client.post(url, json=payload)
-                    if resp.status_code == 200:
-                        data = resp.json()
-                        raw_txt = data["candidates"][0]["content"]["parts"][0]["text"]
-                        parsed = json.loads(raw_txt)
-                        parsed["id"] = r["id"]
-                        parsed["priority"] = r["priority"]
-                        parsed["enabled"] = True
-                        compiled = validate_compiled_rule(parsed)
-            except Exception:
-                compiled = None
-
-        if compiled is None:
-            compiled = compile_rule_deterministic(r)
-
-        compiled_rules.append(compiled)
+        compiled_rules.append(compile_rule_deterministic(r))
 
     compiled_rules.sort(key=lambda x: (x["priority"], x["id"]))
 

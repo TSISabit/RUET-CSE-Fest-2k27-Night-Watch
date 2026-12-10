@@ -1,12 +1,9 @@
 import json
-from dotenv import load_dotenv
 from fastapi import FastAPI, Request
 from fastapi.responses import JSONResponse
 
 from app.validation import validate_event_structure
 from app.engine import NightWatchEngine
-
-load_dotenv()
 
 app = FastAPI(title="Night Watch Rule Engine - Byte City Bank", version="1.0.0")
 engine = NightWatchEngine()

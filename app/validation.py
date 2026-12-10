@@ -11,7 +11,7 @@ from app.constants import (
     VALID_AGE_BANDS,
 )
 
-TS_REGEX = re.compile(r"^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}[+-]\d{2}:\d{2}$")
+TS_REGEX = re.compile(r"[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}\+06:00")
 DATE_REGEX = re.compile(r"^\d{4}-\d{2}-\d{2}$")
 
 
@@ -28,7 +28,7 @@ def is_strict_str(val: Any) -> bool:
 
 
 def is_valid_ts(val: Any) -> bool:
-    if not is_strict_str(val) or not TS_REGEX.match(val):
+    if not is_strict_str(val) or not TS_REGEX.fullmatch(val):
         return False
     try:
         datetime.fromisoformat(val)
@@ -101,6 +101,9 @@ def validate_event_structure(event: dict) -> Optional[str]:
     if event["type"] not in VALID_EVENT_TYPES:
         return "UNKNOWN_TYPE"
     if not is_valid_ts(event["ts"]) or not is_valid_ts(event["received_at"]):
+        return "INVALID_FIELD"
+    # Both timestamps now have the same fixed-width format and offset.
+    if event["received_at"] < event["ts"]:
         return "INVALID_FIELD"
 
     etype = event["type"]
